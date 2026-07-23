@@ -16,6 +16,9 @@ boardCommentsRouter.post('/:boardId/comments', (req: Request, res: Response) => 
     return res.status(400).json({ error: 'userId, userName, userColor, and text are required' });
   }
   const comment = store.addComment(boardId, userId, userName, userColor, x || 0, y || 0, text, mentions || [], parentId);
+  if (!comment) {
+    return res.status(409).json({ error: 'Comment already exists' });
+  }
   res.status(201).json(comment);
 });
 

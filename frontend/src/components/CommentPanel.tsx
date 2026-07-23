@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { v4 as uuidv4 } from 'uuid';
 import { MessageCircle, Reply, Check, AtSign, X, Send } from 'lucide-react';
 import { useBoardStore } from '../store/useBoardStore';
+import { useWebSocket } from '../hooks/useWebSocket';
 import type { Comment } from '@/types';
 
 interface CommentPanelProps {
@@ -37,6 +39,7 @@ function renderCommentText(text: string) {
 
 export function CommentPanel({ isOpen, onClose, boardId }: CommentPanelProps) {
   const { comments, users, currentUser, setComments, addComment, addReplyToComment, resolveComment } = useBoardStore();
+  const { sendCommentAdd, sendCommentReply } = useWebSocket(boardId);
 
   const [newCommentText, setNewCommentText] = useState('');
   const [replyingTo, setReplyingTo] = useState<string | null>(null);
@@ -126,50 +129,56 @@ export function CommentPanel({ isOpen, onClose, boardId }: CommentPanelProps) {
     return matches ? matches.map((m) => m.slice(1)) : [];
   };
 
-  const handleAddComment = async () => {
+  const handleAddComment = () => {
     if (!newCommentText.trim() || !currentUser) return;
     const mentions = extractMentions(newCommentText);
-    try {
-      const res = await fetch(`/api/boards/${boardId}/comments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: currentUser.id,
-          userName: currentUser.name,
-          userColor: currentUser.color,
-          x: 0,
-          y: 0,
-          text: newCommentText,
-          mentions,
-        }),
-      });
-      const comment: Comment = await res.json();
-      addComment(comment);
-      setNewCommentText('');
-    } catch {}
+    const commentId = uuidv4();
+    const now = Date.now();
+    const comment: Comment = {
+      id: commentId,
+      boardId,
+      userId: currentUser.id,
+      userName: currentUser.name,
+      userColor: currentUser.color,
+      x: 0,
+      y: 0,
+      text: newCommentText,
+      mentions,
+      parentId: null,
+      replies: [],
+      createdAt: now,
+      resolved: false,
+    };
+    addComment(comment);
+    sendCommentAdd({ id: commentId, x: 0, y: 0, text: newCommentText, mentions });
+    setNewCommentText('');
   };
 
-  const handleReply = async (commentId: string) => {
+  const handleReply = (commentId: string) => {
     const text = replyTexts[commentId]?.trim();
     if (!text || !currentUser) return;
     const mentions = extractMentions(text);
-    try {
-      const res = await fetch(`/api/comments/${commentId}/reply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: currentUser.id,
-          userName: currentUser.name,
-          userColor: currentUser.color,
-          text,
-          mentions,
-        }),
-      });
-      const reply: Comment = await res.json();
-      addReplyToComment(commentId, reply);
-      setReplyTexts((prev) => ({ ...prev, [commentId]: '' }));
-      setReplyingTo(null);
-    } catch {}
+    const replyId = uuidv4();
+    const now = Date.now();
+    const reply: Comment = {
+      id: replyId,
+      boardId,
+      userId: currentUser.id,
+      userName: currentUser.name,
+      userColor: currentUser.color,
+      x: 0,
+      y: 0,
+      text,
+      mentions,
+      parentId: commentId,
+      replies: [],
+      createdAt: now,
+      resolved: false,
+    };
+    addReplyToComment(commentId, reply);
+    sendCommentReply({ commentId, text, mentions, id: replyId });
+    setReplyTexts((prev) => ({ ...prev, [commentId]: '' }));
+    setReplyingTo(null);
   };
 
   const handleResolve = async (commentId: string) => {

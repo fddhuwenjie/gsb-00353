@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server as HttpServer } from 'http';
-import { MessageType, WSMessage } from '../types/index.js';
+import { MessageType, type WSMessage } from '../types/index.js';
 import {
   handleJoin,
   handleLeave,
@@ -14,13 +14,8 @@ import {
   handleCommentAdd,
   handleCommentReply,
   setWssInstance,
+  type ExtendedWebSocket,
 } from './handlers.js';
-
-interface ExtendedWebSocket extends WebSocket {
-  userId?: string;
-  boardId?: string;
-  isAlive?: boolean;
-}
 
 export function createWebSocketServer(server: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -34,43 +29,92 @@ export function createWebSocketServer(server: HttpServer): WebSocketServer {
     });
 
     ws.on('message', (rawData) => {
+      let message: WSMessage;
       try {
-        const message: WSMessage = JSON.parse(rawData.toString());
-        
+        message = JSON.parse(rawData.toString()) as WSMessage;
+      } catch {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: MessageType.ERROR,
+            userId: '',
+            boardId: '',
+            data: { message: '无效的消息格式', code: 'INVALID_JSON' },
+            timestamp: Date.now(),
+          }));
+        }
+        return;
+      }
+
+      if (!message || typeof message.type !== 'string') {
+        return;
+      }
+
+      if (message.type === MessageType.JOIN) {
+        handleJoin(ws, message);
+        return;
+      }
+
+      if (!ws.userId || !ws.boardId) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: MessageType.ERROR,
+            userId: '',
+            boardId: message.boardId || '',
+            data: { message: '请先加入白板', code: 'NOT_JOINED' },
+            timestamp: Date.now(),
+          }));
+        }
+        return;
+      }
+
+      if (message.boardId !== ws.boardId) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: MessageType.ERROR,
+            userId: ws.userId,
+            boardId: ws.boardId,
+            data: { message: '白板不匹配', code: 'BOARD_MISMATCH' },
+            timestamp: Date.now(),
+          }));
+        }
+        return;
+      }
+
+      try {
         switch (message.type) {
-          case MessageType.JOIN:
-            handleJoin(ws, message.boardId);
-            break;
           case MessageType.CURSOR_UPDATE:
-            handleCursorUpdate(ws, message.data as { x: number; y: number });
+            handleCursorUpdate(ws, message);
             break;
           case MessageType.ELEMENT_ADD:
-            handleElementAdd(ws, message.data as any);
+            handleElementAdd(ws, message);
             break;
           case MessageType.ELEMENT_UPDATE:
-            handleElementUpdate(ws, message.data as any);
+            handleElementUpdate(ws, message);
             break;
           case MessageType.ELEMENT_DELETE:
-            handleElementDelete(ws, message.data as string);
+            handleElementDelete(ws, message);
             break;
           case MessageType.ELEMENTS_BATCH_UPDATE:
-            handleElementsBatchUpdate(ws, message.data as any[]);
+            handleElementsBatchUpdate(ws, message);
             break;
           case MessageType.ELEMENT_LOCK:
-            handleElementLock(ws, message.data as { elementId: string });
+            handleElementLock(ws, message);
             break;
           case MessageType.ELEMENT_UNLOCK:
-            handleElementUnlock(ws, message.data as { elementId: string });
+            handleElementUnlock(ws, message);
             break;
           case MessageType.COMMENT_ADD:
-            handleCommentAdd(ws, message.data as { x: number; y: number; text: string; mentions: string[]; parentId?: string });
+            handleCommentAdd(ws, message);
             break;
           case MessageType.COMMENT_REPLY:
-            handleCommentReply(ws, message.data as { commentId: string; text: string; mentions: string[] });
+            handleCommentReply(ws, message);
+            break;
+          case MessageType.LEAVE:
+            handleLeave(ws);
             break;
         }
       } catch (error) {
-        console.error('WebSocket message error:', error);
+        console.error('WebSocket handler error:', error);
       }
     });
 
@@ -84,13 +128,14 @@ export function createWebSocketServer(server: HttpServer): WebSocketServer {
   });
 
   const interval = setInterval(() => {
-    wss.clients.forEach((ws: ExtendedWebSocket) => {
-      if (ws.isAlive === false) {
-        handleLeave(ws);
-        return ws.terminate();
+    wss.clients.forEach((ws) => {
+      const extWs = ws as ExtendedWebSocket;
+      if (extWs.isAlive === false) {
+        handleLeave(extWs);
+        return extWs.terminate();
       }
-      ws.isAlive = false;
-      ws.ping();
+      extWs.isAlive = false;
+      extWs.ping();
     });
   }, 30000);
 

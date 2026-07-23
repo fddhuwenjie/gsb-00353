@@ -10,6 +10,7 @@ import type {
   Comment,
   ShareLink,
   AlignmentGuide,
+  ConnectionState,
 } from '@/types';
 
 interface BoardState {
@@ -30,6 +31,7 @@ interface BoardState {
   showVersionPanel: boolean;
   showCommentPanel: boolean;
   showSharePanel: boolean;
+  connectionState: ConnectionState;
   setBoardId: (id: string | null) => void;
   setBoardName: (name: string) => void;
   setElements: (elements: CanvasElement[]) => void;
@@ -39,8 +41,9 @@ interface BoardState {
   setToolState: (state: Partial<ToolState>) => void;
   setViewport: (viewport: Partial<ViewportState>) => void;
   setSelection: (selection: Partial<SelectionState>) => void;
-  setUsers: (users: User[]) => void;
+  setUsers: (users: User[] | ((prev: User[]) => User[])) => void;
   setCurrentUser: (user: User | null) => void;
+  setConnectionState: (state: ConnectionState) => void;
   clearSelection: () => void;
   bringToFront: (id: string) => void;
   sendToBack: (id: string) => void;
@@ -53,6 +56,7 @@ interface BoardState {
   addComment: (comment: Comment) => void;
   addReplyToComment: (commentId: string, reply: Comment) => void;
   resolveComment: (commentId: string) => void;
+  applySnapshot: (elements: CanvasElement[], comments: Comment[], users: User[]) => void;
   setShareLinks: (links: ShareLink[]) => void;
   setShowTemplatePanel: (show: boolean) => void;
   setShowVersionPanel: (show: boolean) => void;
@@ -65,7 +69,7 @@ interface BoardState {
   distributeElements: (elementIds: string[], direction: 'horizontal' | 'vertical') => void;
 }
 
-export const useBoardStore = create<BoardState>((set, get) => ({
+export const useBoardStore = create<BoardState>((set) => ({
   boardId: null,
   boardName: '',
   elements: [],
@@ -99,14 +103,18 @@ export const useBoardStore = create<BoardState>((set, get) => ({
   showVersionPanel: false,
   showCommentPanel: false,
   showSharePanel: false,
+  connectionState: 'connecting',
 
   setBoardId: (id) => set({ boardId: id }),
   setBoardName: (name) => set({ boardName: name }),
   setElements: (elements) => set({ elements }),
 
-  addElement: (element) => set((state) => ({
-    elements: [...state.elements, element],
-  })),
+  addElement: (element) => set((state) => {
+    if (state.elements.some(el => el.id === element.id)) {
+      return state;
+    }
+    return { elements: [...state.elements, element] };
+  }),
 
   updateElement: (id, updates) => set((state) => ({
     elements: state.elements.map((el) =>
@@ -133,8 +141,11 @@ export const useBoardStore = create<BoardState>((set, get) => ({
     selection: { ...prev.selection, ...selection },
   })),
 
-  setUsers: (users) => set({ users }),
+  setUsers: (users) => set((state) => ({
+    users: typeof users === 'function' ? users(state.users) : users,
+  })),
   setCurrentUser: (user) => set({ currentUser: user }),
+  setConnectionState: (connectionState) => set({ connectionState }),
 
   clearSelection: () => set({
     selection: { selectedElementId: null, selectionBox: null, selectedElementIds: [] },
@@ -197,21 +208,53 @@ export const useBoardStore = create<BoardState>((set, get) => ({
   setVersionSnapshots: (snapshots) => set({ versionSnapshots: snapshots }),
   setComments: (comments) => set({ comments }),
 
-  addComment: (comment) => set((state) => ({
-    comments: [...state.comments, comment],
-  })),
+  addComment: (comment) => set((state) => {
+    function existsIn(list: Comment[]): boolean {
+      for (const c of list) {
+        if (c.id === comment.id) return true;
+        if (existsIn(c.replies)) return true;
+      }
+      return false;
+    }
+    if (existsIn(state.comments)) return state;
 
-  addReplyToComment: (commentId, reply) => set((state) => ({
-    comments: state.comments.map((c) =>
-      c.id === commentId ? { ...c, replies: [...c.replies, reply] } : c
-    ),
-  })),
+    if (comment.parentId) {
+      return {
+        comments: state.comments.map((c) => {
+          if (c.id === comment.parentId) {
+            return { ...c, replies: [...c.replies, comment] };
+          }
+          return c;
+        }),
+      };
+    }
+    return { comments: [...state.comments, comment] };
+  }),
+
+  addReplyToComment: (commentId, reply) => set((state) => {
+    function addReply(list: Comment[]): Comment[] {
+      return list.map((c) => {
+        if (c.id === commentId) {
+          if (c.replies.some(r => r.id === reply.id)) return c;
+          return { ...c, replies: [...c.replies, reply] };
+        }
+        return { ...c, replies: addReply(c.replies) };
+      });
+    }
+    return { comments: addReply(state.comments) };
+  }),
 
   resolveComment: (commentId) => set((state) => ({
     comments: state.comments.map((c) =>
       c.id === commentId ? { ...c, resolved: true } : c
     ),
   })),
+
+  applySnapshot: (elements, comments, users) => set({
+    elements,
+    comments,
+    users,
+  }),
 
   setShareLinks: (links) => set({ shareLinks: links }),
   setShowTemplatePanel: (show) => set({ showTemplatePanel: show }),
@@ -236,7 +279,7 @@ export const useBoardStore = create<BoardState>((set, get) => ({
     const selected = state.elements.filter((el) => elementIds.includes(el.id));
     if (selected.length < 2) return state;
 
-    let updates: Map<string, Partial<CanvasElement>> = new Map();
+    const updates: Map<string, Partial<CanvasElement>> = new Map();
 
     switch (direction) {
       case 'left': {
@@ -282,7 +325,7 @@ export const useBoardStore = create<BoardState>((set, get) => ({
     const selected = state.elements.filter((el) => elementIds.includes(el.id));
     if (selected.length < 3) return state;
 
-    let updates: Map<string, Partial<CanvasElement>> = new Map();
+    const updates: Map<string, Partial<CanvasElement>> = new Map();
 
     if (direction === 'horizontal') {
       const sorted = [...selected].sort((a, b) => a.x - b.x);

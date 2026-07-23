@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import { useRef, useEffect, useState, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { useBoardStore } from '../store/useBoardStore';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -67,6 +67,7 @@ export function Canvas({ boardId, isReadOnly }: CanvasProps) {
     addElement,
     updateElement,
     deleteElement,
+    addComment,
     users,
     currentUser,
     clearSelection,
@@ -85,7 +86,7 @@ export function Canvas({ boardId, isReadOnly }: CanvasProps) {
     sendElementLock,
     sendElementUnlock,
     sendCommentAdd,
-  } = useWebSocket({ boardId });
+  } = useWebSocket(boardId);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -448,7 +449,8 @@ export function Canvas({ boardId, isReadOnly }: CanvasProps) {
 
         case 'eraser':
           const elementsToDelete = elements.filter((el) =>
-            isPointInElement(worldPos.x, worldPos.y, el, toolState.strokeWidth)
+            isPointInElement(worldPos.x, worldPos.y, el, toolState.strokeWidth) &&
+            (!el.lockedBy || el.lockedBy === currentUser?.id)
           );
           elementsToDelete.forEach((el) => {
             deleteElement(el.id);
@@ -629,24 +631,28 @@ export function Canvas({ boardId, isReadOnly }: CanvasProps) {
             const mentionedUser = users.find(u => u.name === match[1]);
             if (mentionedUser) mentions.push(mentionedUser.id);
           }
-          sendCommentAdd({ x: worldPos.x, y: worldPos.y, text: commentText, mentions });
-          fetch(`/api/boards/${boardId}/comments`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              userId: currentUser?.id,
-              userName: currentUser?.name,
-              userColor: currentUser?.color,
-              x: worldPos.x,
-              y: worldPos.y,
-              text: commentText,
-              mentions,
-            }),
+          const commentId = uuidv4();
+          const now = Date.now();
+          addComment({
+            id: commentId,
+            boardId,
+            userId: currentUser?.id || '',
+            userName: currentUser?.name || '',
+            userColor: currentUser?.color || '#000',
+            x: worldPos.x,
+            y: worldPos.y,
+            text: commentText,
+            mentions,
+            parentId: null,
+            replies: [],
+            createdAt: now,
+            resolved: false,
           });
+          sendCommentAdd({ id: commentId, x: worldPos.x, y: worldPos.y, text: commentText, mentions });
         }
       }
     },
-    [getCanvasCoords, elements, addElement, updateElement, sendElementAdd, sendElementUpdate, sendCommentAdd, currentUser, users, boardId, isReadOnly]
+    [getCanvasCoords, elements, addElement, updateElement, addComment, sendElementAdd, sendElementUpdate, sendCommentAdd, currentUser, users, boardId, isReadOnly]
   );
 
   const handleKeyDown = useCallback(

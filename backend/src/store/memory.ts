@@ -451,8 +451,14 @@ class SQLiteStore {
     return this.getBoard(boardId);
   }
 
-  addComment(boardId: string, userId: string, userName: string, userColor: string, x: number, y: number, text: string, mentions: string[], parentId?: string): Comment {
-    const id = uuidv4();
+  addComment(boardId: string, userId: string, userName: string, userColor: string, x: number, y: number, text: string, mentions: string[], parentId?: string, clientId?: string): Comment | null {
+    const id = clientId || uuidv4();
+
+    const existing = db.prepare('SELECT id FROM comments WHERE id = ?').get(id);
+    if (existing) {
+      return null;
+    }
+
     const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO comments (id, board_id, user_id, user_name, user_color, x, y, text, mentions, parent_id, created_at, resolved)
@@ -542,15 +548,16 @@ class SQLiteStore {
     return result.changes > 0;
   }
 
-  addReply(commentId: string, userId: string, userName: string, userColor: string, text: string, mentions: string[]): Comment | undefined {
+  addReply(commentId: string, userId: string, userName: string, userColor: string, text: string, mentions: string[], expectedBoardId?: string, clientId?: string): Comment | undefined {
     const parentStmt = db.prepare('SELECT * FROM comments WHERE id = ?');
     const parent = parentStmt.get(commentId) as {
       id: string;
       board_id: string;
     } | undefined;
     if (!parent) return undefined;
+    if (expectedBoardId && parent.board_id !== expectedBoardId) return undefined;
 
-    return this.addComment(parent.board_id, userId, userName, userColor, 0, 0, text, mentions, commentId);
+    return this.addComment(parent.board_id, userId, userName, userColor, 0, 0, text, mentions, commentId, clientId) ?? undefined;
   }
 
   createShareLink(boardId: string, permission: 'read' | 'edit', expiresAt?: number): ShareLink {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, MoreHorizontal, Trash2, Copy, Pencil, Calendar, FileEdit, LayoutTemplate } from 'lucide-react';
 import { getPresetTemplates, createBoardFromTemplate } from '../utils/templates';

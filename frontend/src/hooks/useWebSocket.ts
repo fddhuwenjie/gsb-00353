@@ -1,18 +1,48 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { useBoardStore } from '../store/useBoardStore';
 import { MessageType } from '@/types';
-import type { WSMessage, CanvasElement, User, Comment } from '@/types';
+import type { WSMessage, CanvasElement, Comment, JoinPayload } from '@/types';
 
-interface UseWebSocketOptions {
-  boardId: string;
-  onConnected?: () => void;
-  onDisconnected?: () => void;
+const MAX_RECONNECT_ATTEMPTS = 10;
+const BASE_RECONNECT_DELAY = 1000;
+const MAX_RECONNECT_DELAY = 30000;
+
+interface ConnectionStateInternal {
+  ws: WebSocket | null;
+  reconnectAttempts: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  intentionalClose: boolean;
+  connectionGen: number;
+  consumerCount: number;
 }
 
-export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSocketOptions) {
-  const wsRef = useRef<WebSocket | null>(null);
+const connections = new Map<string, ConnectionStateInternal>();
+
+function getConnection(boardId: string): ConnectionStateInternal {
+  let conn = connections.get(boardId);
+  if (!conn) {
+    conn = {
+      ws: null,
+      reconnectAttempts: 0,
+      reconnectTimer: null,
+      intentionalClose: false,
+      connectionGen: 0,
+      consumerCount: 0,
+    };
+    connections.set(boardId, conn);
+  }
+  return conn;
+}
+
+function sendErrorToStore(message: string) {
+  console.warn('WebSocket error:', message);
+}
+
+export function useWebSocket(boardId: string) {
+  const consumerIdRef = useRef(0);
+  const registeredRef = useRef(false);
+
   const {
-    setElements,
     addElement,
     updateElement,
     deleteElement,
@@ -20,67 +50,132 @@ export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSoc
     setCurrentUser,
     addComment,
     addReplyToComment,
+    applySnapshot,
+    setConnectionState,
   } = useBoardStore();
 
-  const connect = useCallback(() => {
-    const wsUrl = 'ws://localhost:8353/ws';
+  const handlersRef = useRef({
+    addElement,
+    updateElement,
+    deleteElement,
+    setUsers,
+    setCurrentUser,
+    addComment,
+    addReplyToComment,
+    applySnapshot,
+    setConnectionState,
+  });
+  handlersRef.current = {
+    addElement,
+    updateElement,
+    deleteElement,
+    setUsers,
+    setCurrentUser,
+    addComment,
+    addReplyToComment,
+    applySnapshot,
+    setConnectionState,
+  };
+
+  const cleanup = useCallback((conn: ConnectionStateInternal) => {
+    if (conn.reconnectTimer) {
+      clearTimeout(conn.reconnectTimer);
+      conn.reconnectTimer = null;
+    }
+    if (conn.ws) {
+      conn.ws.onopen = null;
+      conn.ws.onmessage = null;
+      conn.ws.onclose = null;
+      conn.ws.onerror = null;
+      conn.ws.close();
+      conn.ws = null;
+    }
+  }, []);
+
+  const connect = useCallback((bId: string) => {
+    const conn = getConnection(bId);
+    if (conn.ws) {
+      cleanup(conn);
+    }
+
+    const wsUrl = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
     const ws = new WebSocket(wsUrl);
+    const myGen = ++conn.connectionGen;
+
+    conn.ws = ws;
+    if (conn.reconnectAttempts === 0) {
+      handlersRef.current.setConnectionState('connecting');
+    } else {
+      handlersRef.current.setConnectionState('reconnecting');
+    }
 
     ws.onopen = () => {
+      if (myGen !== conn.connectionGen) {
+        ws.close();
+        return;
+      }
+      conn.reconnectAttempts = 0;
+      handlersRef.current.setConnectionState('open');
+
+      const currentUser = useBoardStore.getState().currentUser;
       ws.send(JSON.stringify({
         type: MessageType.JOIN,
-        boardId,
-        userId: '',
+        boardId: bId,
+        userId: currentUser?.id || '',
+        data: {},
         timestamp: Date.now(),
       }));
-      onConnected?.();
     };
 
     ws.onmessage = (event) => {
+      if (myGen !== conn.connectionGen) return;
+
       try {
         const message: WSMessage = JSON.parse(event.data);
+        const h = handlersRef.current;
 
         switch (message.type) {
-          case MessageType.JOIN: {
-            const data = message.data as { user: User; elements: CanvasElement[] };
-            setCurrentUser(data.user);
-            setElements(data.elements);
+          case MessageType.JOIN:
+          case MessageType.SYNC_STATE: {
+            const data = message.data as JoinPayload;
+            h.setCurrentUser(data.user);
+            h.applySnapshot(data.elements, data.comments, data.users);
             break;
           }
 
           case MessageType.USER_LIST: {
-            setUsers(message.data as User[]);
+            h.setUsers(message.data as any);
             break;
           }
 
           case MessageType.ELEMENT_ADD: {
-            addElement(message.data as CanvasElement);
+            h.addElement(message.data as CanvasElement);
             break;
           }
 
           case MessageType.ELEMENT_UPDATE: {
             const data = message.data as { id: string; updates: Partial<CanvasElement> };
-            updateElement(data.id, data.updates);
+            h.updateElement(data.id, data.updates);
             break;
           }
 
           case MessageType.ELEMENT_DELETE: {
             const data = message.data as { id: string };
-            deleteElement(data.id);
+            h.deleteElement(data.id);
             break;
           }
 
           case MessageType.ELEMENTS_BATCH_UPDATE: {
             const elements = message.data as CanvasElement[];
             elements.forEach((el) => {
-              updateElement(el.id, el);
+              h.updateElement(el.id, el);
             });
             break;
           }
 
           case MessageType.CURSOR_UPDATE: {
             const data = message.data as { userId: string; cursor: { x: number; y: number } };
-            setUsers((prev) =>
+            h.setUsers((prev) =>
               prev.map((u) =>
                 u.id === data.userId ? { ...u, cursor: data.cursor } : u
               )
@@ -89,25 +184,31 @@ export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSoc
           }
 
           case MessageType.ELEMENT_LOCK: {
-            const data = message.data as { elementId: string; userId: string };
-            updateElement(data.elementId, { lockedBy: data.userId });
+            const data = message.data as { elementId: string; lockedBy: string };
+            h.updateElement(data.elementId, { lockedBy: data.lockedBy });
             break;
           }
 
           case MessageType.ELEMENT_UNLOCK: {
             const data = message.data as { elementId: string };
-            updateElement(data.elementId, { lockedBy: null });
+            h.updateElement(data.elementId, { lockedBy: null });
             break;
           }
 
           case MessageType.COMMENT_ADD: {
-            addComment(message.data as Comment);
+            h.addComment(message.data as Comment);
             break;
           }
 
           case MessageType.COMMENT_REPLY: {
             const data = message.data as { commentId: string; reply: Comment };
-            addReplyToComment(data.commentId, data.reply);
+            h.addReplyToComment(data.commentId, data.reply);
+            break;
+          }
+
+          case MessageType.ERROR: {
+            const errData = message.data as { message: string };
+            sendErrorToStore(errData.message);
             break;
           }
         }
@@ -117,28 +218,76 @@ export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSoc
     };
 
     ws.onclose = () => {
-      onDisconnected?.();
-      wsRef.current = null;
+      if (myGen !== conn.connectionGen) return;
+
+      conn.ws = null;
+
+      if (conn.intentionalClose || conn.consumerCount === 0) {
+        handlersRef.current.setConnectionState('closed');
+        return;
+      }
+
+      handlersRef.current.setConnectionState('reconnecting');
+
+      if (conn.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        const attempt = conn.reconnectAttempts++;
+        const delay = Math.min(
+          BASE_RECONNECT_DELAY * Math.pow(2, attempt),
+          MAX_RECONNECT_DELAY
+        );
+        const jitter = delay * 0.1 * Math.random();
+        conn.reconnectTimer = setTimeout(() => {
+          if (myGen === conn.connectionGen && conn.consumerCount > 0) {
+            connect(bId);
+          }
+        }, delay + jitter);
+      } else {
+        handlersRef.current.setConnectionState('closed');
+      }
     };
 
-    ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
+    ws.onerror = () => {
+      // onclose will handle reconnection
     };
+  }, [cleanup]);
 
-    wsRef.current = ws;
-  }, [boardId, setCurrentUser, setElements, setUsers, addElement, updateElement, deleteElement, addComment, addReplyToComment, onConnected, onDisconnected]);
+  useEffect(() => {
+    if (!boardId) return;
 
-  const disconnect = useCallback(() => {
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+    const conn = getConnection(boardId);
+    consumerIdRef.current = ++conn.consumerCount;
+    registeredRef.current = true;
+
+    conn.intentionalClose = false;
+    conn.reconnectAttempts = 0;
+
+    if (!conn.ws || conn.ws.readyState === WebSocket.CLOSED) {
+      connect(boardId);
+    } else if (conn.ws.readyState === WebSocket.OPEN) {
+      handlersRef.current.setConnectionState('open');
     }
-  }, []);
+
+    return () => {
+      const c = getConnection(boardId);
+      c.consumerCount--;
+      registeredRef.current = false;
+
+      if (c.consumerCount <= 0) {
+        c.intentionalClose = true;
+        cleanup(c);
+        c.consumerCount = 0;
+        c.reconnectAttempts = 0;
+        handlersRef.current.setConnectionState('closed');
+        connections.delete(boardId);
+      }
+    };
+  }, [boardId, connect, cleanup, setConnectionState]);
 
   const send = useCallback((type: MessageType, data: unknown) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    const conn = connections.get(boardId);
+    if (conn?.ws?.readyState === WebSocket.OPEN) {
       const currentUser = useBoardStore.getState().currentUser;
-      wsRef.current.send(JSON.stringify({
+      conn.ws.send(JSON.stringify({
         type,
         boardId,
         userId: currentUser?.id || '',
@@ -161,7 +310,7 @@ export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSoc
   }, [send]);
 
   const sendElementDelete = useCallback((id: string) => {
-    send(MessageType.ELEMENT_DELETE, id);
+    send(MessageType.ELEMENT_DELETE, { id });
   }, [send]);
 
   const sendElementsBatchUpdate = useCallback((elements: CanvasElement[]) => {
@@ -176,21 +325,18 @@ export function useWebSocket({ boardId, onConnected, onDisconnected }: UseWebSoc
     send(MessageType.ELEMENT_UNLOCK, { elementId });
   }, [send]);
 
-  const sendCommentAdd = useCallback((data: { x: number; y: number; text: string; mentions: string[]; parentId?: string }) => {
+  const sendCommentAdd = useCallback((data: { id?: string; x: number; y: number; text: string; mentions: string[]; parentId?: string }) => {
     send(MessageType.COMMENT_ADD, data);
   }, [send]);
 
-  const sendCommentReply = useCallback((data: { commentId: string; text: string; mentions: string[] }) => {
+  const sendCommentReply = useCallback((data: { commentId: string; text: string; mentions: string[]; id?: string }) => {
     send(MessageType.COMMENT_REPLY, data);
   }, [send]);
 
-  useEffect(() => {
-    connect();
-    return () => disconnect();
-  }, [connect, disconnect]);
+  const { connectionState } = useBoardStore();
 
   return {
-    isConnected: wsRef.current?.readyState === WebSocket.OPEN,
+    connectionState,
     sendCursorUpdate,
     sendElementAdd,
     sendElementUpdate,

@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc",
-    "start": "node dist/server.js"
+    "build": "rm -rf dist && tsc",
+    "start": "node dist/backend/src/server.js",
+    "test": "tsx src/websocket/__test__/protocol.test.ts"
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",

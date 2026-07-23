@@ -17,7 +17,7 @@ interface AlignmentToolbarProps {
 
 export function AlignmentToolbar({ selectedElementIds }: AlignmentToolbarProps) {
   const { alignElements, distributeElements, boardId } = useBoardStore();
-  const { sendElementsBatchUpdate } = useWebSocket({ boardId: boardId || '' });
+  const { sendElementsBatchUpdate } = useWebSocket(boardId || '');
 
   if (selectedElementIds.length < 2) return null;
 
